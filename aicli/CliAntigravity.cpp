@@ -92,6 +92,9 @@ QStringList CliAntigravity::promptArgs() const
     };
     if (!m_modelName.isEmpty()) {
         args << QStringLiteral("--model") << m_modelName;
+        if (m_modelName.contains(QStringLiteral("Hydrogen (XHigh)"), Qt::CaseInsensitive)) {
+             args << QStringLiteral("--effort") << QStringLiteral("high");
+        }
     }
     return args;
 }
