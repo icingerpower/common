@@ -46,6 +46,19 @@ public:
     static std::function<QString(const QList<QString> &gptReplies)> CHOOSE_ALL_SAME_OR_EMPTY;
 
 
+    enum class Complexity {
+        Simple,
+        Hard
+    };
+
+    using CustomTransport = std::function<void(
+        Complexity complexity,
+        const QString &model,
+        const QString &prompt,
+        const QList<QString> &imagePaths,
+        std::function<void(QString raw)> onOk,
+        std::function<void(TransportError err)> onErr)>;
+
     static OpenAi2* instance();
     struct Step{
         QString id;
@@ -54,6 +67,7 @@ public:
         QList<QString> imagePaths;
         QString gptModel = "gpt-5-mini";
         QString gptModelAfterHalfFailure = "gpt-5.2"; // Once the number of failure = maxRetries / 2, we use a better model
+        Complexity complexity = Complexity::Simple;
 
         std::function<QString(int nAttempts)> getPrompt;
         std::function<void(const QString &gptReply)> apply;
@@ -62,11 +76,24 @@ public:
 
         int maxRetries = 10;
         QString getGptModel(int attempt) const;
+        Complexity getComplexity(int attempt) const;
     };
     void init(const QString &apiKey
             , int maxQueriesSameTime = 5
             , int maxQueriesImageSameTime = 1
             , int timeoutMsBetweenImageQueries = 30000);
+
+    // Install a custom low-level transport (e.g. local AI CLI adapter) without
+    // modifying OpenAI API credentials/settings. When installed, OpenAi2 is
+    // considered ready even if no OpenAI API key was configured.
+    void setCustomTransport(CustomTransport transport
+            , const QString &cacheNamespace = QString{}
+            , int maxQueriesSameTime = 40
+            , int maxQueriesImageSameTime = 2
+            , int timeoutMsBetweenImageQueries = 0
+            , int phase2TimeoutMs = 300000);
+    void clearCustomTransport();
+    bool hasCustomTransport() const;
 
 #ifdef OPENAI2_UNIT_TESTS
     // Test Hooks
@@ -84,6 +111,7 @@ public:
 
     struct StepMultipleAskAi : Step{ // Prompt is asked several time and the AI will select the best reply
         int neededReplies = 3; // For instance 3 valid replies are needed
+        Complexity bestReplyComplexity = Complexity::Hard;
         std::function<QString(int nAttempts, const QList<QString> &gptValidReplies)> getPromptGetBestReply;
         std::function<bool(const QString &gptReply, const QString &lastWhy)> validateBestReply;
     };
@@ -146,13 +174,20 @@ private:
         std::function<void(QString raw)> onStepSuccess,
         std::function<void(QString err)> onStepFailure);
 
-    // Low-level single call to OpenAI Responses API
+    // Low-level single call to OpenAI Responses API or active custom transport
     void _callResponses(
+        Complexity complexity,
         const QString& model,
         const QString& prompt,
         const QList<QString>& imagePaths,
         std::function<void(QString raw)> onOk,
         std::function<void(TransportError err)> onErr);
+
+    bool _isBackendReady() const;
+    int _activeMaxQueriesSameTime() const;
+    int _activeMaxQueriesImageSameTime() const;
+    int _activeTimeoutMsBetweenImageQueries() const;
+    QByteArray _effectiveCacheKeyBytes(const Step &step) const;
 
     // Cache helpers
     bool _tryLoadCache(const Step& step, QString* cached) const;
@@ -178,7 +213,8 @@ private:
         std::function<QString(int attempt, const QList<QString>& valids)> getPromptGetBestReply,
         std::function<bool(const QString&)> validateBest,
         std::function<void(QString best)> onBest,
-        std::function<void(QString err)> onFail);
+        std::function<void(QString err)> onFail,
+        Complexity bestReplyComplexity = Complexity::Hard);
 
     void _runBatch(
         const QList<QSharedPointer<Step>>& steps,
@@ -205,6 +241,12 @@ private:
     int m_maxQueriesImageSameTime;
     int m_timeoutMsBetweenImageQueries; // To avoid being blocked as queries with image easily reach quota
     bool m_initialized;
+    CustomTransport m_customTransport;
+    QString m_customCacheNamespace;
+    int m_customMaxQueriesSameTime = 40;
+    int m_customMaxQueriesImageSameTime = 2;
+    int m_customTimeoutMsBetweenImageQueries = 0;
+    int m_customPhase2TimeoutMs = 300000;
     
 #ifdef OPENAI2_UNIT_TESTS
     std::function<void(const QString& model, const QString& prompt, const QList<QString>& imagePaths, std::function<void(QString raw)> onOk, std::function<void(TransportError err)> onErr)> m_transport;

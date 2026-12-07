@@ -77,6 +77,8 @@ OpenAi2::OpenAi2(QObject *parent)
 {
     m_maxQueriesSameTime = 5;
     m_maxQueriesImageSameTime = 1;
+    m_timeoutMsBetweenImageQueries = 30000;
+    m_initialized = false;
     m_inFlightText = 0;
     m_inFlightImage = 0;
     m_pumping = false;
@@ -108,6 +110,63 @@ void OpenAi2::init(const QString &apiKey
     m_timeoutMsBetweenImageQueries = timeoutMsBetweenImageQueries;
 }
 
+void OpenAi2::setCustomTransport(CustomTransport transport
+                                 , const QString &cacheNamespace
+                                 , int maxQueriesSameTime
+                                 , int maxQueriesImageSameTime
+                                 , int timeoutMsBetweenImageQueries
+                                 , int phase2TimeoutMs)
+{
+    m_customTransport = std::move(transport);
+    m_customCacheNamespace = cacheNamespace;
+    m_customMaxQueriesSameTime = maxQueriesSameTime;
+    m_customMaxQueriesImageSameTime = maxQueriesImageSameTime;
+    m_customTimeoutMsBetweenImageQueries = timeoutMsBetweenImageQueries;
+    m_customPhase2TimeoutMs = phase2TimeoutMs;
+}
+
+void OpenAi2::clearCustomTransport()
+{
+    m_customTransport = nullptr;
+    m_customCacheNamespace.clear();
+}
+
+bool OpenAi2::hasCustomTransport() const
+{
+    return static_cast<bool>(m_customTransport);
+}
+
+bool OpenAi2::_isBackendReady() const
+{
+    return static_cast<bool>(m_customTransport) || m_initialized;
+}
+
+int OpenAi2::_activeMaxQueriesSameTime() const
+{
+    return m_customTransport ? m_customMaxQueriesSameTime : m_maxQueriesSameTime;
+}
+
+int OpenAi2::_activeMaxQueriesImageSameTime() const
+{
+    return m_customTransport ? m_customMaxQueriesImageSameTime : m_maxQueriesImageSameTime;
+}
+
+int OpenAi2::_activeTimeoutMsBetweenImageQueries() const
+{
+    return m_customTransport ? m_customTimeoutMsBetweenImageQueries : m_timeoutMsBetweenImageQueries;
+}
+
+QByteArray OpenAi2::_effectiveCacheKeyBytes(const Step &step) const
+{
+    if (m_customTransport && !m_customCacheNamespace.isEmpty())
+    {
+        const QString tierTag = (step.complexity == Complexity::Hard)
+                ? QStringLiteral("H") : QStringLiteral("S");
+        return (m_customCacheNamespace + QLatin1Char('|') + tierTag + QLatin1Char('|') + step.cachingKey).toUtf8();
+    }
+    return step.cachingKey.toUtf8();
+}
+
 qint64 OpenAi2::_now() const
 {
 #ifdef OPENAI2_UNIT_TESTS
@@ -127,6 +186,12 @@ void OpenAi2::resetForTests()
 {
     m_initialized = false;
     m_openAiKey = "";
+    m_customTransport = nullptr;
+    m_customCacheNamespace.clear();
+    m_customMaxQueriesSameTime = 40;
+    m_customMaxQueriesImageSameTime = 2;
+    m_customTimeoutMsBetweenImageQueries = 0;
+    m_customPhase2TimeoutMs = 300000;
     m_pendingText.clear();
     m_pendingImage.clear();
     m_inFlightText = 0;
@@ -153,8 +218,8 @@ void OpenAi2::setTimeProviderForTests(std::function<qint64()> provider)
 OpenAi2::DebugState OpenAi2::getDebugStateForTests() const
 {
     DebugState s;
-    s.initialized = m_initialized;
-    s.maxQueriesSameTime = m_maxQueriesSameTime;
+    s.initialized = _isBackendReady();
+    s.maxQueriesSameTime = _activeMaxQueriesSameTime();
     s.inFlightText = m_inFlightText;
     s.inFlightImage = m_inFlightImage;
     s.pumping = m_pumping;
@@ -183,9 +248,22 @@ QString OpenAi2::Step::getGptModel(int attempt) const
     return this->gptModel;
 }
 
+OpenAi2::Complexity OpenAi2::Step::getComplexity(int attempt) const
+{
+    if (this->complexity == Complexity::Hard)
+    {
+        return Complexity::Hard;
+    }
+    if (this->maxRetries > 0 && attempt > (this->maxRetries / 2))
+    {
+        return Complexity::Hard;
+    }
+    return Complexity::Simple;
+}
+
 void OpenAi2::askGpt(const QList<QSharedPointer<Step>> &stepsInQueue, const QString &model)
 {
-    if (!m_initialized)
+    if (!_isBackendReady())
     {
         ExceptionOpenAiNotInitialized ex;
         ex.raise();
@@ -245,7 +323,7 @@ void OpenAi2::_runMultipleTime(
          , std::function<void()> onAllSuccess
          , std::function<void(QString)> onAllFailure)
 {
-    if (!m_initialized)
+    if (!_isBackendReady())
     {
         ExceptionOpenAiNotInitialized ex;
         ex.raise();
@@ -256,6 +334,63 @@ void OpenAi2::_runMultipleTime(
     if (stepsInQueue.isEmpty())
     {
         if (onAllSuccess) onAllSuccess();
+        return;
+    }
+
+    // In custom transport mode (e.g. CLI batching), submit all steps in the queue
+    // concurrently so independent steps can coalesce into batches and run across
+    // parallel CLI workers. OpenAI API mode preserves the exact legacy sequential
+    // trampoline below.
+    if (m_customTransport && stepsInQueue.size() > 1)
+    {
+        auto remaining = QSharedPointer<int>::create(stepsInQueue.size());
+        auto firstError = QSharedPointer<QString>::create();
+        auto finished = QSharedPointer<bool>::create(false);
+
+        auto settle = [remaining, firstError, finished, onAllSuccess, onAllFailure]() {
+            if (*finished)
+                return;
+            (*remaining)--;
+            if (*remaining <= 0)
+            {
+                *finished = true;
+                if (firstError->isEmpty())
+                {
+                    if (onAllSuccess) onAllSuccess();
+                }
+                else
+                {
+                    if (onAllFailure) onAllFailure(*firstError);
+                }
+            }
+        };
+
+        for (int i = 0; i < stepsInQueue.size(); ++i)
+        {
+            auto step = stepsInQueue[i];
+            this->_runStepCollectN(
+                step,
+                step->neededReplies,
+                step->chooseBest,
+                [step, settle](QString best)
+                {
+                    if (step->apply)
+                    {
+                        step->apply(best);
+                    }
+                    settle();
+                },
+                [i, firstError, settle](QString err)
+                {
+                    qWarning() << "askGptMultipleTime failed step" << i << ":" << err;
+                    if (firstError->isEmpty())
+                    {
+                        *firstError = err;
+                    }
+                    settle();
+                }
+            );
+        }
         return;
     }
 
@@ -304,7 +439,7 @@ void OpenAi2::_runMultipleTime(
 
 void OpenAi2::askGptMultipleTimeAi(const QList<QSharedPointer<StepMultipleAskAi>> &stepsInQueue, const QString &model)
 {
-    if (!m_initialized)
+    if (!_isBackendReady())
     {
         ExceptionOpenAiNotInitialized ex;
         ex.raise();
@@ -387,7 +522,8 @@ QCoro::Task<void> OpenAi2::askGptMultipleTimeAiCoro(const QList<QSharedPointer<S
                 promise->reportException(ex);
                 promise->reportFinished();
                 QTimer::singleShot(0, [runNext](){ *runNext = nullptr; });
-            }
+            },
+            step->bestReplyComplexity
         );
     };
 
@@ -401,7 +537,7 @@ void OpenAi2::askGptBatch(const QList<QSharedPointer<Step>> &stepsIndependants,
                           const QString &progressCsvFilePath,
                           int nQueriesLeftForNonBatch)
 {
-    if (!m_initialized)
+    if (!_isBackendReady())
     {
         ExceptionOpenAiNotInitialized ex;
         ex.raise();
@@ -428,7 +564,7 @@ void OpenAi2::askGptBatchMultipleTime(const QList<QSharedPointer<StepMultipleAsk
                                       const QString &progressCsvFilePath,
                                       int nQueriesLeftForNonBatch)
 {
-    if (!m_initialized)
+    if (!_isBackendReady())
     {
         ExceptionOpenAiNotInitialized ex;
         ex.raise();
@@ -466,7 +602,7 @@ void OpenAi2::askGptBatchMultipleTimeAi(const QList<QSharedPointer<StepMultipleA
                                         const QString &progressCsvFilePath,
                                         int nQueriesLeftForNonBatch)
 {
-    if (!m_initialized)
+    if (!_isBackendReady())
     {
         ExceptionOpenAiNotInitialized ex;
         ex.raise();
@@ -503,7 +639,7 @@ void OpenAi2::_runQueue(const QList<QSharedPointer<Step>> &steps,
                         std::function<void()> onAllSuccess,
                         std::function<void(QString)> onAllFailure)
 {
-    if (!m_initialized)
+    if (!_isBackendReady())
     {
         ExceptionOpenAiNotInitialized ex;
         ex.raise();
@@ -580,7 +716,7 @@ void OpenAi2::_runStepWithRetries(const QSharedPointer<Step> &step,
                                   std::function<void(QString raw)> onStepSuccess,
                                   std::function<void(QString err)> onStepFailure)
 {
-    if (!m_initialized)
+    if (!_isBackendReady())
     {
         ExceptionOpenAiNotInitialized ex;
         ex.raise();
@@ -641,8 +777,10 @@ void OpenAi2::_runStepWithRetries(const QSharedPointer<Step> &step,
 
         QString model;
         model = this->_selectModelForAttempt(*step.data(), a);
+        const Complexity complexity = step->getComplexity(a);
 
         this->_callResponses(
+            complexity,
             model,
             prompt,
             step->imagePaths,
@@ -748,7 +886,8 @@ void OpenAi2::_runStepWithRetries(const QSharedPointer<Step> &step,
     (*doAttempt)();
 }
 
-void OpenAi2::_callResponses(const QString &model,
+void OpenAi2::_callResponses(Complexity complexity,
+                             const QString &model,
                              const QString &prompt,
                              const QList<QString> &imagePaths,
                              std::function<void(QString raw)> onOk,
@@ -767,8 +906,8 @@ void OpenAi2::_callResponses(const QString &model,
     };
 
     // SCHEDULE HERE
-    // This ensures both Real and Fake transports (used in tests) respect the scheduler/throttling.
-    _schedule([this, model, prompt, imagePaths, wrappedOk, wrappedErr](std::function<void()> done) {
+    // This ensures both Real and Fake/Custom transports respect the scheduler/throttling.
+    _schedule([this, complexity, model, prompt, imagePaths, wrappedOk, wrappedErr](std::function<void()> done) {
         
         // Wrap callbacks to trigger 'done' when finished.
         // IMPORTANT: done() must always be called to decrement m_inFlightText.
@@ -795,6 +934,11 @@ void OpenAi2::_callResponses(const QString &model,
         };
 
         try {
+            if (m_customTransport)
+            {
+                m_customTransport(complexity, model, prompt, imagePaths, doneOk, doneErr);
+                return;
+            }
 #ifdef OPENAI2_UNIT_TESTS
             if (m_transport)
             {
@@ -1107,8 +1251,7 @@ bool OpenAi2::_tryLoadCache(const Step &step, QString *rawOut) const
         return false;
     }
 
-    QByteArray keyBytes;
-    keyBytes = step.cachingKey.toUtf8();
+    QByteArray keyBytes = this->_effectiveCacheKeyBytes(step);
 
     QByteArray hash;
     hash = QCryptographicHash::hash(keyBytes, QCryptographicHash::Sha256);
@@ -1151,8 +1294,7 @@ void OpenAi2::_storeCache(const Step &step, const QString &raw) const
         d.mkpath(dirPath);
     }
 
-    QByteArray keyBytes;
-    keyBytes = step.cachingKey.toUtf8();
+    QByteArray keyBytes = this->_effectiveCacheKeyBytes(step);
 
     QByteArray hash;
     hash = QCryptographicHash::hash(keyBytes, QCryptographicHash::Sha256);
@@ -1228,14 +1370,14 @@ void OpenAi2::_pumpLoop()
         // --- IMAGE ---
         if (!m_pendingImage.isEmpty())
         {
-            if (m_inFlightImage < m_maxQueriesImageSameTime)
+            if (m_inFlightImage < _activeMaxQueriesImageSameTime())
             {
                 qint64 elapsed = now - m_lastImageQueryStartTimeMs;
-                if (m_timeoutMsBetweenImageQueries > 0 && elapsed < m_timeoutMsBetweenImageQueries)
+                const int imageDelayMs = _activeTimeoutMsBetweenImageQueries();
+                if (imageDelayMs > 0 && elapsed < imageDelayMs)
                 {
                    // Throttled. Schedule wake up but DO NOT STOP checking text.
-                   // qWarning() << "Image throttled. Elapsed:" << elapsed << "Timeout:" << m_timeoutMsBetweenImageQueries;
-                   _requestPump(m_timeoutMsBetweenImageQueries - elapsed + 10);
+                   _requestPump(imageDelayMs - elapsed + 10);
                 }
                 else
                 {
@@ -1267,8 +1409,7 @@ void OpenAi2::_pumpLoop()
         // --- TEXT ---
         if (!m_pendingText.isEmpty())
         {
-             // qWarning() << "Checking Text Queue. Count:" << m_pendingText.size() << "InFlight:" << m_inFlightText << "Max:" << m_maxQueriesSameTime;
-             if (m_inFlightText < m_maxQueriesSameTime)
+             if (m_inFlightText < _activeMaxQueriesSameTime())
              {
                  auto job = m_pendingText.dequeue();
                  // qWarning() << "Dequeued Text Job. Pending size now:" << m_pendingText.size();
@@ -1383,7 +1524,8 @@ void OpenAi2::_runStepCollectNThenAskBestAI(const QSharedPointer<Step> &step,
                                             std::function<QString(int attempt, const QList<QString> &valids)> getPromptGetBestReply,
                                             std::function<bool(const QString &)> validateBest,
                                             std::function<void(QString best)> onBest,
-                                            std::function<void(QString err)> onFail)
+                                            std::function<void(QString err)> onFail,
+                                            Complexity bestReplyComplexity)
 {
     // Use _runStepCollectN to get the N replies first
     // Then, in the success callback, launch the AI "best selection" step asynchronously
@@ -1421,14 +1563,14 @@ void OpenAi2::_runStepCollectNThenAskBestAI(const QSharedPointer<Step> &step,
     QSharedPointer<int> attempts = QSharedPointer<int>::create(0);
     QSharedPointer<std::function<void()>> one = QSharedPointer<std::function<void()>>::create();
 
-    (*one) = [this, step, neededReplies, getPromptGetBestReply, validateBest, onBest, onFail, valids, attempts, one]()
+    (*one) = [this, step, neededReplies, bestReplyComplexity, getPromptGetBestReply, validateBest, onBest, onFail, valids, attempts, one]()
     {
         auto proxyStep = QSharedPointer<Step>::create(*step);
         proxyStep->apply = nullptr;
 
         this->_runStepWithRetries(
             proxyStep,
-            [this, neededReplies, getPromptGetBestReply, validateBest, onBest, onFail, valids, step, attempts, one](QString raw)
+            [this, neededReplies, bestReplyComplexity, getPromptGetBestReply, validateBest, onBest, onFail, valids, step, attempts, one](QString raw)
             {
                 valids->push_back(raw);
 
@@ -1443,7 +1585,7 @@ void OpenAi2::_runStepCollectNThenAskBestAI(const QSharedPointer<Step> &step,
                     // Guard to ensure we only call back once (either success, failure, or timeout)
                     auto phase2Guard = QSharedPointer<std::atomic_bool>::create(false);
                     
-                    *runBest = [this, step, valids, attemptBest, getPromptGetBestReply, validateBest, onBest, onFail, runBest, phase2Guard]()
+                    *runBest = [this, step, bestReplyComplexity, valids, attemptBest, getPromptGetBestReply, validateBest, onBest, onFail, runBest, phase2Guard]()
                     {
                         QString prompt = "";
                         if (getPromptGetBestReply)
@@ -1453,7 +1595,8 @@ void OpenAi2::_runStepCollectNThenAskBestAI(const QSharedPointer<Step> &step,
                         
                         auto stepBest = QSharedPointer<Step>::create();
                         stepBest->id = step->id + "_best";
-                        stepBest->gptModel = step->gptModel; 
+                        stepBest->gptModel = step->gptModel;
+                        stepBest->complexity = bestReplyComplexity;
                         stepBest->maxRetries = 5; 
                         stepBest->getPrompt = [getPromptGetBestReply, valids](int a) {
                              return getPromptGetBestReply(a, *valids);
@@ -1465,9 +1608,10 @@ void OpenAi2::_runStepCollectNThenAskBestAI(const QSharedPointer<Step> &step,
                         stepBest->apply = nullptr;
                         
                         // Timeout Logic
-                        int timeoutMs = 60000;
+                        int timeoutMs = m_customTransport ? m_customPhase2TimeoutMs : 60000;
 #ifdef OPENAI2_UNIT_TESTS
-                        timeoutMs = 1000; 
+                        if (!m_customTransport)
+                            timeoutMs = 1000; 
 #endif
                         QTimer::singleShot(timeoutMs, [onFail, phase2Guard, runBest](){
                             bool expected = false;
