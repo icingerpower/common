@@ -40,6 +40,8 @@ public:
 protected:
     WorkingDirectoryManager();
     QDir m_workingDir;
+    mutable QString m_keepAliveSettingsPath;
+    mutable QSharedPointer<QSettings> m_keepAliveSettings;
 };
 
 #endif // CONFIGWEBSITES_H

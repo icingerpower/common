@@ -40,6 +40,7 @@ private:
     // ("" on failure). The transport is plaintext because the D-Bus peer is the
     // local keyring daemon over the user's private session bus.
     QString openSession(QString *error) const;
+    void closeSession(const QString &sessionPath) const;
 
     // Ensures the given collection/item object paths are unlocked, driving a
     // Prompt if the daemon requires one. Returns false if still locked.

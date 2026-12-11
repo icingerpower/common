@@ -26,8 +26,12 @@ WorkingDirectoryManager *WorkingDirectoryManager::instance()
 //----------------------------------------
 QSharedPointer<QSettings> WorkingDirectoryManager::settings() const
 {
-    return QSharedPointer<QSettings>{new QSettings{settingsFilePath(),
-                    QSettings::IniFormat}};
+    const QString path = settingsFilePath();
+    if (!m_keepAliveSettings || m_keepAliveSettingsPath != path) {
+        m_keepAliveSettingsPath = path;
+        m_keepAliveSettings = QSharedPointer<QSettings>::create(path, QSettings::IniFormat);
+    }
+    return QSharedPointer<QSettings>::create(path, QSettings::IniFormat);
 }
 
 QSharedPointer<QSettings> WorkingDirectoryManager::settingsLocalIfClient() const
@@ -92,6 +96,8 @@ void WorkingDirectoryManager::setWorkingDir(const QString &dir)
 void WorkingDirectoryManager::setWorkingDir(const QDir &dir)
 {
     m_workingDir = dir;
+    m_keepAliveSettings.reset();
+    m_keepAliveSettingsPath.clear();
     QStringList dirs;
     QSettings settings;
     if (settings.contains(KEY_RECENT)) {

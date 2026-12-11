@@ -11,6 +11,7 @@
 #include <QDBusPendingCall>
 #include <QDBusPendingReply>
 #include <QEventLoop>
+#include <QScopeGuard>
 #include <QTimer>
 #include <QMap>
 
@@ -74,16 +75,43 @@ bool SecretStore::isAvailable() const
     if (!QDBusConnection::sessionBus().isConnected()) {
         return false;
     }
-    QDBusInterface dbus(QStringLiteral("org.freedesktop.DBus"),
-                        QStringLiteral("/org/freedesktop/DBus"),
-                        QStringLiteral("org.freedesktop.DBus"),
-                        QDBusConnection::sessionBus());
-    QDBusReply<QStringList> names = dbus.call(QStringLiteral("ListActivatableNames"));
+    static bool s_checked = false;
+    static bool s_available = false;
+    if (s_checked) {
+        return s_available;
+    }
+    QDBusMessage listMsg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("/org/freedesktop/DBus"),
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("ListActivatableNames"));
+    QDBusReply<QStringList> names = QDBusConnection::sessionBus().call(listMsg);
     if (names.isValid() && names.value().contains(kService)) {
+        s_checked = true;
+        s_available = true;
         return true;
     }
-    QDBusReply<bool> owned = dbus.call(QStringLiteral("NameHasOwner"), kService);
-    return owned.isValid() && owned.value();
+    QDBusMessage ownerMsg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("/org/freedesktop/DBus"),
+        QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("NameHasOwner"));
+    ownerMsg << kService;
+    QDBusReply<bool> owned = QDBusConnection::sessionBus().call(ownerMsg);
+    s_available = owned.isValid() && owned.value();
+    s_checked = (names.isValid() || owned.isValid());
+    return s_available;
+}
+
+void SecretStore::closeSession(const QString &sessionPath) const
+{
+    if (sessionPath.isEmpty()) {
+        return;
+    }
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        kService, sessionPath, QStringLiteral("org.freedesktop.Secret.Session"),
+        QStringLiteral("Close"));
+    QDBusConnection::sessionBus().call(msg, QDBus::NoBlock);
 }
 
 QString SecretStore::openSession(QString *error) const
@@ -178,6 +206,7 @@ bool SecretStore::setSecret(const QString &account, const QString &secret, QStri
     if (session.isEmpty()) {
         return false;
     }
+    const auto sessionGuard = qScopeGuard([this, &session]() { closeSession(session); });
     if (!ensureUnlocked({defaultCollectionPath()}, error)) {
         return false;
     }
@@ -221,6 +250,7 @@ QString SecretStore::getSecret(const QString &account, bool *found, QString *err
     if (session.isEmpty()) {
         return QString();
     }
+    const auto sessionGuard = qScopeGuard([this, &session]() { closeSession(session); });
 
     QMap<QString, QString> attributes;
     attributes.insert(QStringLiteral("application"), m_application);
@@ -279,7 +309,8 @@ QString SecretStore::getSecret(const QString &account, bool *found, QString *err
 
 bool SecretStore::removeSecret(const QString &account, QString *error)
 {
-    openSession(error);
+    const QString session = openSession(error);
+    const auto sessionGuard = qScopeGuard([this, &session]() { closeSession(session); });
     QMap<QString, QString> attributes;
     attributes.insert(QStringLiteral("application"), m_application);
     attributes.insert(QStringLiteral("account"), account);
