@@ -1,5 +1,6 @@
 #include "AvailableCliTable.h"
 #include "CliAntigravity.h"
+#include "CliCodex.h"
 
 #include <QVector>
 
@@ -24,6 +25,10 @@ void AvailableCliTable::refresh()
     const quint64 generation = m_refreshGeneration;
     m_inFlightExecKeys.clear();
     m_resolvedExecAvail.clear();
+
+    // Re-read Codex's local models cache (fast filesystem check, no subprocess)
+    // before syncing so newly unlocked Codex models appear immediately on Refresh.
+    CliCodex::refreshModelsFromCache();
 
     syncWithRegistry(false);
 

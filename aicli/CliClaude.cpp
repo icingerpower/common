@@ -2,22 +2,75 @@
 
 #include <QDir>
 #include <QFile>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
+
+namespace {
+
+QString formatClaudeEffortLabel(const QString &effort)
+{
+    const QString lower = effort.trimmed().toLower();
+    if (lower == QLatin1String("xhigh")) {
+        return QStringLiteral("XHigh");
+    }
+    if (lower.isEmpty()) {
+        return {};
+    }
+    return lower.left(1).toUpper() + lower.mid(1);
+}
+
+QHash<QString, CliClaude *> &claudeInstancePool()
+{
+    static QHash<QString, CliClaude *> pool;
+    return pool;
+}
+
+} // namespace
+
+CliClaude::CliClaude(QString modelSlug, QString displayName, QString effort)
+    : m_modelSlug(std::move(modelSlug))
+    , m_displayName(std::move(displayName))
+    , m_effort(std::move(effort))
+{
+}
 
 QString CliClaude::getName() const
 {
-    return QStringLiteral("Claude");
+    if (m_modelSlug.isEmpty()) {
+        return QStringLiteral("Claude");
+    }
+    const QString label = m_displayName.isEmpty() ? m_modelSlug : m_displayName;
+    if (!m_effort.isEmpty()) {
+        return QStringLiteral("Claude - %1 (%2)").arg(label, formatClaudeEffortLabel(m_effort));
+    }
+    return QStringLiteral("Claude - ") + label;
 }
 
 QString CliClaude::getDescription() const
 {
-    return QStringLiteral("Anthropic Claude Code CLI");
+    if (m_modelSlug.isEmpty()) {
+        return QStringLiteral("Anthropic Claude Code CLI");
+    }
+    const QString label = m_displayName.isEmpty() ? m_modelSlug : m_displayName;
+    if (!m_effort.isEmpty()) {
+        return QStringLiteral("Anthropic Claude Code CLI (%1, effort: %2)")
+            .arg(label, formatClaudeEffortLabel(m_effort));
+    }
+    return QStringLiteral("Anthropic Claude Code CLI (%1)").arg(label);
 }
 
 QString CliClaude::getModel() const
 {
+    if (!m_modelSlug.isEmpty()) {
+        const QString label = m_displayName.isEmpty() ? m_modelSlug : m_displayName;
+        if (!m_effort.isEmpty()) {
+            return QStringLiteral("%1 (%2)").arg(label, formatClaudeEffortLabel(m_effort));
+        }
+        return label;
+    }
     const QString fromArgs = AbstractCli::getModel();
     if (!fromArgs.isEmpty()) {
         return fromArgs;
@@ -48,16 +101,23 @@ QString CliClaude::getExecutable() const
 
 QStringList CliClaude::promptArgs() const
 {
-    return {
+    QStringList args{
         QStringLiteral("-p"),
         QStringLiteral("-"),                         // read prompt from stdin
         QStringLiteral("--dangerously-skip-permissions"),
     };
+    if (!m_modelSlug.isEmpty()) {
+        args << QStringLiteral("--model") << m_modelSlug;
+    }
+    if (!m_effort.isEmpty()) {
+        args << QStringLiteral("--effort") << m_effort;
+    }
+    return args;
 }
 
 QStringList CliClaude::translationPromptArgs() const
 {
-    return {
+    QStringList args{
         QStringLiteral("-p"),
         QStringLiteral("-"),
         QStringLiteral("--dangerously-skip-permissions"),
@@ -66,6 +126,13 @@ QStringList CliClaude::translationPromptArgs() const
         QStringLiteral("--output-format"), QStringLiteral("stream-json"),
         QStringLiteral("--verbose"),
     };
+    if (!m_modelSlug.isEmpty()) {
+        args << QStringLiteral("--model") << m_modelSlug;
+    }
+    if (!m_effort.isEmpty()) {
+        args << QStringLiteral("--effort") << m_effort;
+    }
+    return args;
 }
 
 QString CliClaude::extractTextFromOutput(const QByteArray &rawOutput) const
@@ -128,3 +195,80 @@ QString CliClaude::parseMembership(const QString &versionOutput) const
 }
 
 DECLARE_CLI(CliClaude)
+
+void CliClaude::ensureInitialModelsLoaded()
+{
+    struct Preset {
+        const char *slug;
+        const char *label;
+        const char *effort;
+    };
+    static constexpr Preset kPresets[] = {
+        {"opus",   "Opus",   "high"},
+        {"opus",   "Opus",   "medium"},
+        {"sonnet", "Sonnet", "high"},
+        {"sonnet", "Sonnet", "medium"},
+        {"haiku",  "Haiku",  "medium"},
+    };
+    auto &pool = claudeInstancePool();
+    QList<AbstractCli *> children;
+    for (const Preset &p : kPresets) {
+        const QString slug = QString::fromLatin1(p.slug);
+        const QString label = QString::fromLatin1(p.label);
+        const QString effort = QString::fromLatin1(p.effort);
+        const QString key = slug + QLatin1Char('|') + effort;
+        CliClaude *cli = pool.value(key, nullptr);
+        if (!cli) {
+            cli = new CliClaude(slug, label, effort);
+            pool.insert(key, cli);
+        }
+        children.append(cli);
+    }
+    AbstractCli::replaceDynamicChildren(&instanceCliClaude, children);
+}
+
+bool CliClaude::resolveModelByCliName(const QString &nameOrExecutable)
+{
+    static const QString prefix = QStringLiteral("Claude - ");
+    if (!nameOrExecutable.startsWith(prefix, Qt::CaseInsensitive)) {
+        return false;
+    }
+    QString rest = nameOrExecutable.mid(prefix.size()).trimmed();
+    QString effort;
+    static const QRegularExpression reEffort(QStringLiteral(R"(\s*\((low|medium|high|xhigh|max)\)\s*$)"),
+                                             QRegularExpression::CaseInsensitiveOption);
+    const auto m = reEffort.match(rest);
+    if (m.hasMatch()) {
+        effort = m.captured(1).toLower();
+        rest = rest.left(m.capturedStart()).trimmed();
+    }
+    if (rest.isEmpty()) {
+        return false;
+    }
+    const QString slug = rest.toLower();
+    const QString key = slug + QLatin1Char('|') + effort;
+    auto &pool = claudeInstancePool();
+    CliClaude *cli = pool.value(key, nullptr);
+    if (!cli) {
+        cli = new CliClaude(slug, rest, effort);
+        pool.insert(key, cli);
+    }
+    QList<AbstractCli *> existing;
+    for (AbstractCli *c : AbstractCli::ALL_CLIS()) {
+        if (c && c != &instanceCliClaude
+            && c->getExecutable() == QLatin1String("claude")) {
+            existing.append(c);
+        }
+    }
+    if (!existing.contains(cli)) {
+        existing.append(cli);
+        AbstractCli::replaceDynamicChildren(&instanceCliClaude, existing);
+    }
+    return true;
+}
+
+const bool CliClaude::s_hooksRegistered = []() {
+    AbstractCli::registerDynamicInitializer(&CliClaude::ensureInitialModelsLoaded);
+    AbstractCli::registerDynamicResolver(&CliClaude::resolveModelByCliName);
+    return true;
+}();
