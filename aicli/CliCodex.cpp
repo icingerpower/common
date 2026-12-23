@@ -261,10 +261,10 @@ QList<CliCodex::ModelSpec> CliCodex::parseModelsCacheJson(const QByteArray &json
             picked = desired;
         }
         if (picked.isEmpty()) {
-            out.append({e.slug, e.displayName, {}});
+            out.append(ModelSpec{e.slug, e.displayName, {}});
         } else {
             for (const QString &eff : picked) {
-                out.append({e.slug, e.displayName, eff});
+                out.append(ModelSpec{e.slug, e.displayName, eff});
             }
         }
     }
