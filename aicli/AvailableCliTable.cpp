@@ -1,6 +1,7 @@
 #include "AvailableCliTable.h"
 #include "CliAntigravity.h"
 #include "CliCodex.h"
+#include "CliGrok.h"
 
 #include <QVector>
 
@@ -49,13 +50,19 @@ void AvailableCliTable::refresh()
         _ensureExecCheckStarted(row.cli, generation);
     }
 
-    // Also query `agy models` asynchronously so newly released models (such as
-    // Hydrogen / Carbon) appear automatically without hardcoding.
+    // Also query `agy models` and `grok models` asynchronously so newly
+    // released models appear automatically without hardcoding.
     CliAntigravity::refreshModelsAsync(this, [this, generation](bool liveSuccess) {
         if (generation != m_refreshGeneration) {
             return;
         }
         syncWithRegistry(liveSuccess);
+    });
+    CliGrok::refreshModelsAsync(this, [this, generation](bool) {
+        if (generation != m_refreshGeneration) {
+            return;
+        }
+        syncWithRegistry(false);
     });
 }
 

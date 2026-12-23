@@ -22,6 +22,8 @@ set(AICLI_FILES
     ${CMAKE_CURRENT_LIST_DIR}/CliCodex.cpp
     ${CMAKE_CURRENT_LIST_DIR}/CliDeepseek.h
     ${CMAKE_CURRENT_LIST_DIR}/CliDeepseek.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/CliGrok.h
+    ${CMAKE_CURRENT_LIST_DIR}/CliGrok.cpp
     ${CMAKE_CURRENT_LIST_DIR}/CliKimi.h
     ${CMAKE_CURRENT_LIST_DIR}/CliKimi.cpp
     ${CMAKE_CURRENT_LIST_DIR}/CliMistral.h
